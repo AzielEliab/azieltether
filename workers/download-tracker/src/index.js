@@ -301,16 +301,33 @@ async function collectStats(env, request) {
 }
 
 function installScript() {
+  const pinnedSha256 = "500182fac4ac477042a088dab9088aa45bce2ebe8361e833b86a65463ad0ecd1";
   return `#!/usr/bin/env bash
 # AzielTether one-click install. Counted download via this Worker.
+# Checksum is verified before unpack. Author: Aziel Eliab.
 set -euo pipefail
 HOST="${HOST}"
 ASSET="${DEFAULT_ASSET}"
+PINNED_SHA256="${pinnedSha256}"
 WORKDIR="\${AZIELTETHER_HOME:-\$HOME/azieltether}"
 mkdir -p "\$WORKDIR"
 cd "\$WORKDIR"
 echo "Downloading counted tarball from \${HOST}/download (User-Agent Mozilla/5.0)…"
 curl -fsSL -A 'Mozilla/5.0' "\${HOST}/download?asset=\${ASSET}" -o "\${ASSET}"
+if command -v sha256sum >/dev/null 2>&1; then
+  actual="\$(sha256sum "\${ASSET}" | awk '{print \$1}')"
+else
+  actual="\$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "\${ASSET}")"
+fi
+actual="\$(printf '%s' "\${actual}" | tr '[:upper:]' '[:lower:]')"
+if [ "\${actual}" != "\${PINNED_SHA256}" ]; then
+  echo "Refusing to install: checksum mismatch." >&2
+  echo "expected \${PINNED_SHA256}" >&2
+  echo "actual   \${actual}" >&2
+  rm -f "\${ASSET}"
+  exit 1
+fi
+echo "Verified \${ASSET} sha256 \${actual}"
 tar -xzf "\${ASSET}"
 DIR="\$(find . -maxdepth 1 -type d -name 'azieltether-*' | head -n 1)"
 if [ -n "\${DIR}" ]; then

@@ -8,6 +8,7 @@ Author: Aziel Eliab only.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -229,7 +230,8 @@ def refuse_push_fanout(body: Mapping[str, Any] | None) -> dict[str, Any]:
     return {"ok": True, "code": "WIRES-NO-PUSH", "push_fanout": False, "author": WIRES_AUTHOR}
 
 
-def cite_ok(cite: str | None, lockset: str | None) -> bool:
+def cite_shape_ok(cite: str | None, lockset: str | None) -> bool:
+    """True when both values are 64 hex characters. Shape is not authority."""
     try:
         if not cite or not lockset:
             return False
@@ -237,6 +239,50 @@ def cite_ok(cite: str | None, lockset: str | None) -> bool:
         require_hex64("lockset", lockset)
     except ValueError:
         return False
+    return True
+
+
+def cite_ok(
+    cite: str | None,
+    lockset: str | None,
+    *,
+    trusted_lockset: str | None = None,
+    known_cites: Iterable[str] | None = None,
+    peer_id: str | None = None,
+    authorized_peers: Iterable[str] | None = None,
+) -> bool:
+    """Authorize a citation against a trusted lockset and verified hashes.
+
+    A well-formed hash pair is not authority. The lockset must match the
+    trusted lockset and the cite must be one of the verified hashes. When
+    a peer id is presented, that peer must be in the authorized set.
+    """
+    if not cite_shape_ok(cite, lockset):
+        return False
+    if not isinstance(trusted_lockset, str) or known_cites is None:
+        return False
+    try:
+        cite_hex = require_hex64("cite", cite)
+        lock_hex = require_hex64("lockset", lockset)
+        trusted = require_hex64("trusted_lockset", trusted_lockset)
+    except ValueError:
+        return False
+    if lock_hex != trusted:
+        return False
+    known: set[str] = set()
+    for raw in known_cites:
+        try:
+            known.add(require_hex64("cite", str(raw)))
+        except ValueError:
+            continue
+    if cite_hex not in known:
+        return False
+    if peer_id is not None or authorized_peers is not None:
+        if not peer_id:
+            return False
+        allowed = {str(peer) for peer in (authorized_peers or ()) if str(peer)}
+        if str(peer_id) not in allowed:
+            return False
     return True
 
 
@@ -254,6 +300,73 @@ def dwell_ready(
     return (now - cited_at) >= dwell_s
 
 
+def _finite_stamp(value: float | None) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def classify_dwell(
+    *,
+    cited_at: float | None,
+    now: float | None,
+    dwell_s: float = GATE_DWELL_S,
+) -> dict[str, Any]:
+    """Classify measured dwell. Missing or non-finite stamps are uncertain.
+
+    Caller-supplied elapsed stand-ins are not a class. ``cited_at`` and
+    ``now`` must already be trusted measurements.
+    """
+    cited = _finite_stamp(cited_at)
+    current = _finite_stamp(now)
+    if cited is None or current is None:
+        return {
+            "ok": False,
+            "code": "WIRES-DWELL-UNCERTAIN",
+            "class": "uncertain",
+            "applied": False,
+            "author": WIRES_AUTHOR,
+        }
+    if current < cited:
+        return {
+            "ok": False,
+            "code": "WIRES-CLOCK-REVERSED",
+            "class": "clock-reversed",
+            "applied": False,
+            "cited_at": cited,
+            "now": current,
+            "author": WIRES_AUTHOR,
+        }
+    elapsed = current - cited
+    if elapsed < float(dwell_s):
+        return {
+            "ok": False,
+            "code": "WIRES-DWELL-EARLY",
+            "class": "early",
+            "applied": False,
+            "elapsed_s": elapsed,
+            "cited_at": cited,
+            "now": current,
+            "author": WIRES_AUTHOR,
+        }
+    return {
+        "ok": True,
+        "code": "WIRES-DWELL-READY",
+        "class": "valid",
+        "applied": True,
+        "elapsed_s": elapsed,
+        "cited_at": cited,
+        "now": current,
+        "author": WIRES_AUTHOR,
+    }
+
+
 def apply_update(
     *,
     cite: str | None,
@@ -266,7 +379,7 @@ def apply_update(
     dwell_s: float = GATE_DWELL_S,
 ) -> dict[str, Any]:
     """Proof, not timer. Fail-closed."""
-    if not cite_ok(cite, lockset):
+    if not cite_shape_ok(cite, lockset):
         return {
             "ok": False,
             "code": "WIRES-CITE-REQUIRED",
@@ -381,7 +494,7 @@ def refuse_unsend(*, verified: bool) -> dict[str, Any]:
 def partition_rejoin(*, cite: str | None, lockset: str | None, operator: bool) -> dict[str, Any]:
     if AUTO_SPLICE:
         return {"ok": True, "code": "WIRES-AUTO-SPLICE", "author": WIRES_AUTHOR}
-    if cite_ok(cite, lockset) and operator:
+    if cite_shape_ok(cite, lockset) and operator:
         return {"ok": True, "code": "WIRES-REJOIN", "author": WIRES_AUTHOR}
     return {
         "ok": False,

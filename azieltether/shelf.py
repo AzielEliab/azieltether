@@ -36,7 +36,7 @@ from azieltether.canon import canonical_json, require_hex64
 from azieltether.errors import AppendOnlyError
 from azieltether.item import utc_now
 from azieltether.survival import item_digest_ok
-from azieltether.wires import cite_ok, hash_holds
+from azieltether.wires import cite_shape_ok, hash_holds
 
 SHELF_SPEC = "COLD-SHELF-TETHER-1.0"
 SISTER_SPEC = "COLD-MULTI-SHELF-1.0"
@@ -1428,7 +1428,8 @@ def hash_holds_absolute(digest_ok: bool, votes_for: int = 0) -> bool:
 
 
 def cite_lockset_ok(cite: str | None, lockset: str | None) -> bool:
-    return cite_ok(cite, lockset)
+    """Shape check only. Peer authorization is ``cite_ok``."""
+    return cite_shape_ok(cite, lockset)
 
 
 def law_card() -> dict[str, Any]:

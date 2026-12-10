@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from azieltether.canon import sha256_hex
-from azieltether.chain import Chain
+from azieltether.chain import Chain, atomic_write_bytes, atomic_write_text, exclusive_file_lock
 from azieltether.item import utc_now
 from azieltether.survival import MIN_COLD_COPIES, multiply_cold_copies
 
@@ -87,31 +87,60 @@ class Store:
     def lockset_path(self) -> Path:
         return self.home / "lockset.json"
 
-    def _read_json(self, path: Path, fallback: Any) -> Any:
+    def _lock(self):
+        return exclusive_file_lock(self.home / ".store.lock")
+
+    def _read_json_unlocked(self, path: Path, fallback: Any) -> Any:
         if not path.is_file():
             return fallback
         try:
             return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeError):
+            self._quarantine_unlocked(path)
             return fallback
 
+    def _write_json_unlocked(self, path: Path, payload: Any) -> None:
+        text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        atomic_write_text(path, text)
+
+    def _quarantine_unlocked(self, path: Path) -> None:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            return
+        dest = path.with_name(path.name + ".quarantine")
+        if dest.exists():
+            stamp = utc_now().replace("-", "").replace(":", "")
+            dest = path.with_name(f"{path.name}.quarantine-{stamp}")
+        try:
+            atomic_write_bytes(dest, data)
+            path.unlink()
+        except OSError:
+            return
+
+    def _read_json(self, path: Path, fallback: Any) -> Any:
+        with self._lock():
+            return self._read_json_unlocked(path, fallback)
+
     def _write_json(self, path: Path, payload: Any) -> None:
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        with self._lock():
+            self._write_json_unlocked(path, payload)
 
     def node_id(self) -> str:
-        rec = self._read_json(self.node_path, {})
-        if isinstance(rec, dict) and rec.get("node_id"):
-            return str(rec["node_id"])
-        seed = uuid.uuid4().hex + utc_now()
-        node_id = sha256_hex("azieltether-node:" + seed)
-        rec = {
-            "product": "azieltether",
-            "author": "Aziel Eliab",
-            "node_id": node_id,
-            "created_at": utc_now(),
-        }
-        self._write_json(self.node_path, rec)
-        return node_id
+        with self._lock():
+            rec = self._read_json_unlocked(self.node_path, {})
+            if isinstance(rec, dict) and rec.get("node_id"):
+                return str(rec["node_id"])
+            seed = uuid.uuid4().hex + utc_now()
+            node_id = sha256_hex("azieltether-node:" + seed)
+            rec = {
+                "product": "azieltether",
+                "author": "Aziel Eliab",
+                "node_id": node_id,
+                "created_at": utc_now(),
+            }
+            self._write_json_unlocked(self.node_path, rec)
+            return node_id
 
     def node_record(self) -> dict[str, Any]:
         self.node_id()
@@ -161,6 +190,45 @@ class Store:
         state.setdefault("author", "Aziel Eliab")
         state["updated_at"] = utc_now()
         self._write_json(self.state_path, state)
+
+    @property
+    def payload_cites_path(self) -> Path:
+        return self.home / "payload-cites.json"
+
+    def observe_payload_cite(self, cite: str, lockset: str, *, now: float) -> dict[str, Any]:
+        """Record the first trusted observation of a cite. Do not move it.
+
+        A stored stamp that is not a finite number is uncertain. It is not
+        replaced, so a corrupt file cannot become a fresh dwell clock.
+        """
+        key = f"{cite}:{lockset}"
+        with self._lock():
+            rec = self._read_json_unlocked(self.payload_cites_path, {"cites": {}})
+            if not isinstance(rec, dict):
+                rec = {"cites": {}}
+            cites = rec.get("cites")
+            if not isinstance(cites, dict):
+                cites = {}
+                rec["cites"] = cites
+            current = cites.get(key)
+            if isinstance(current, dict) and "cited_at" in current:
+                cited = current.get("cited_at")
+                if isinstance(cited, bool) or not isinstance(cited, (int, float)):
+                    return {"status": "uncertain", "cited_at": None}
+                cited_f = float(cited)
+                if cited_f != cited_f or cited_f in (float("inf"), float("-inf")):
+                    return {"status": "uncertain", "cited_at": None}
+                return {"status": "stored", "cited_at": cited_f}
+            if not isinstance(now, (int, float)) or isinstance(now, bool):
+                return {"status": "uncertain", "cited_at": None}
+            now_f = float(now)
+            if now_f != now_f or now_f in (float("inf"), float("-inf")):
+                return {"status": "uncertain", "cited_at": None}
+            cites[key] = {"cited_at": now_f}
+            rec["author"] = "Aziel Eliab"
+            rec["cites"] = cites
+            self._write_json_unlocked(self.payload_cites_path, rec)
+            return {"status": "recorded", "cited_at": now_f}
 
     def isolated_peers(self) -> list[str]:
         rec = self._read_json(self.isolated_path, {"peers": []})

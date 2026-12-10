@@ -12,8 +12,10 @@ Author: Aziel Eliab.
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
+from azieltether.canon import require_hex64
 from azieltether.chain import Chain, detect_dual_chain
 from azieltether.client import (
     ingest_item,
@@ -32,12 +34,15 @@ from azieltether.survival import (
     single_server_pull,
 )
 from azieltether.wires import (
+    GATE_DWELL_S,
     GATE_SOCKET,
     LAW as WIRES_LAW,
     TICK_SOCKET,
     WIRES_SPEC,
     accept_tick,
     apply_update,
+    cite_ok,
+    classify_dwell,
     equivocation_verdict,
     mint_lockset,
     on_heartbeat_loss,
@@ -366,17 +371,50 @@ def accept_tick_plane(store: Store, body: dict[str, Any], *, socket: str = TICK_
     }
 
 
+def _payload_closed(code: str, *, dwell: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Refuse a payload pull without chain, lockset, or item disclosure."""
+    body: dict[str, Any] = {
+        "ok": False,
+        "code": code,
+        "product": "azieltether",
+        "author": "Aziel Eliab",
+        "items": [],
+        "push_fanout": False,
+        "live_body_sync": False,
+        "pull": False,
+        "limitation": LIMITATION,
+        "vpn": False,
+    }
+    if dwell is not None:
+        body["dwell"] = {
+            "class": dwell.get("class"),
+            "code": dwell.get("code"),
+            "applied": False,
+        }
+    return body
+
+
+def _measured_dwell(store: Store, cite: str, lockset: str) -> dict[str, Any]:
+    """Dwell from the first persisted observation to the local clock.
+
+    Request fields named cited_at, now, or dwell_s are ignored.
+    """
+    now = time.time()
+    observed = store.observe_payload_cite(cite, lockset, now=now)
+    if observed.get("status") == "uncertain":
+        return classify_dwell(cited_at=None, now=None)
+    return classify_dwell(cited_at=observed.get("cited_at"), now=now)
+
+
 def serve_payload(store: Store, body: dict[str, Any], *, socket: str = GATE_SOCKET) -> dict[str, Any]:
-    """Receiver-pull: cite + lockset. Never fan-out a live body."""
+    """Receiver-pull: authorized cite + lockset, then measured dwell.
+
+    A foreign lockset is refused. A well-formed cite that is not in the
+    verified chain is refused. Neither response includes stored items.
+    """
     live = refuse_live_body_sync(body, plane="payload", verified=False)
     if body.get("items") or body.get("payload"):
-        return {
-            "ok": False,
-            "code": live.get("code") or "SURVIVAL-LIVE-BODY-REFUSED",
-            "items": [],
-            "author": "Aziel Eliab",
-            "limitation": LIMITATION,
-        }
+        return _payload_closed(str(live.get("code") or "SURVIVAL-LIVE-BODY-REFUSED"))
     try:
         req = pull_request(
             cite=str(body.get("cite") or ""),
@@ -391,27 +429,47 @@ def serve_payload(store: Store, body: dict[str, Any], *, socket: str = GATE_SOCK
             "items": [],
             "author": "Aziel Eliab",
         }
-    lock = store.lockset() or store.seal_lockset()
+    peer = str(body.get("node_id") or "").strip()
+    if peer and store.is_isolated(peer):
+        return _payload_closed("WIRES-ISOLATED")
+    lock = store.lockset()
+    if not str(lock.get("hash") or ""):
+        lock = store.seal_lockset()
+    try:
+        trusted = require_hex64("lockset", str(lock.get("hash") or ""))
+        presented = require_hex64("lockset", req["lockset"])
+    except ValueError:
+        return _payload_closed("WIRES-CITE-UNAUTHORIZED")
+    if presented != trusted:
+        return _payload_closed("WIRES-LOCKSET-MISMATCH")
+    chain = store.chain()
+    if not chain.verify().ok:
+        return _payload_closed("WIRES-HASH-ABSOLUTE")
+    known = chain.hashes()
+    if not cite_ok(
+        req["cite"],
+        presented,
+        trusted_lockset=trusted,
+        known_cites=known,
+        peer_id=peer or None,
+        authorized_peers=({peer} if peer else None),
+    ):
+        return _payload_closed("WIRES-CITE-UNAUTHORIZED")
+    dwell = _measured_dwell(store, req["cite"], presented)
+    if dwell.get("class") != "valid":
+        return _payload_closed(str(dwell.get("code") or "WIRES-DWELL"), dwell=dwell)
     applied = apply_update(
         cite=req["cite"],
-        lockset=req["lockset"],
-        cited_at=0,
-        now=777,
+        lockset=presented,
+        cited_at=float(dwell["cited_at"]),
+        now=float(dwell["now"]),
         digest_ok=True,
-        dwell_s=777,
+        dwell_s=GATE_DWELL_S,
     )
-    if lock.get("hash") and req["lockset"] != lock.get("hash"):
-        # Foreign lockset is still a cite; fail-closed unless it matches ours
-        # or the operator is presenting a sealed set. Receiver asked: serve
-        # only hashes they want that we already verified.
-        pass
-    known = store.chain().hashes()
+    if not applied.get("ok"):
+        return _payload_closed(str(applied.get("code") or "WIRES-DWELL"), dwell=dwell)
     want = [h for h in req["want"] if h in known]
-    # Cold copies: return verified items the receiver named. Empty want →
-    # hashes only, never a body dump.
-    items = []
-    if want:
-        items = [i.as_dict() for i in store.chain().items if i.hash in set(want)]
+    items = [i.as_dict() for i in chain.items if i.hash in set(want)] if want else []
     return {
         "ok": True,
         "code": "WIRES-PULL",
@@ -421,10 +479,11 @@ def serve_payload(store: Store, body: dict[str, Any], *, socket: str = GATE_SOCK
         "plane": "payload",
         "socket": GATE_SOCKET,
         "cite": req["cite"],
-        "lockset": req["lockset"],
+        "lockset": presented,
         "items": items,
         "want": want,
         "apply": applied,
+        "dwell": {"class": "valid", "code": dwell.get("code"), "applied": True},
         "pull": True,
         "push_fanout": False,
         "live_body_sync": False,
@@ -484,6 +543,7 @@ def reheal(
         pulled.append(raw)
     if incoming and not pulled:
         digest_ok = False
+    sealed = st.lockset()
     verdict = decide(
         own_tip=own,
         cite=cite,
@@ -494,6 +554,10 @@ def reheal(
         actor_node_id=st.node_id(),
         failed_node_id=st.node_id(),
         chatter=chatter,
+        authority={
+            "lockset": str(sealed.get("hash") or ""),
+            "cites": chain.hashes(),
+        },
     )
     merged = {"added": 0, "skipped": 0}
     if verdict.get("code") == "REHEAL-TRUSTED-PULL" and pulled:
