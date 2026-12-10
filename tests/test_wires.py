@@ -132,7 +132,9 @@ def test_accept_peer_refuses_live_push(tmp_path: Path) -> None:
     assert rec["items"] == []
 
 
-def test_tick_and_payload_doors(tmp_path: Path) -> None:
+def test_tick_and_payload_doors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = {"now": 1_700_000_000.0}
+    monkeypatch.setattr("azieltether.protocol.time.time", lambda: clock["now"])
     st = Store(tmp_path / "home")
     item = st.chain().append("work", node_id=st.node_id())
     lock = st.seal_lockset()
@@ -144,6 +146,10 @@ def test_tick_and_payload_doors(tmp_path: Path) -> None:
     assert tick["items"] == []
     assert tick["socket"] == TICK_SOCKET
     pull = pull_request(cite=item.hash, lockset=str(lock["hash"]), want=[item.hash])
+    early = serve_payload(st, pull)
+    assert early["ok"] is False
+    assert early["items"] == []
+    clock["now"] += GATE_DWELL_S
     served = serve_payload(st, pull)
     assert served["ok"] is True
     assert served["socket"] == GATE_SOCKET

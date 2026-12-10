@@ -9,10 +9,14 @@ Author: Aziel Eliab.
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Iterable, Mapping, Sequence
 
 from azieltether.canon import GENESIS_PREV_HASH, canonical_json, digest_mapping, require_hex64
 from azieltether.errors import AppendOnlyError, ChainError, ItemError
@@ -20,6 +24,106 @@ from azieltether.item import Item
 from azieltether.wires import hash_holds
 
 GENESIS_PREV_HASH = GENESIS_PREV_HASH
+
+
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dirfd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(dirfd)
+    except OSError:
+        pass
+    finally:
+        os.close(dirfd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write")
+        view = view[written:]
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Replace ``path`` with ``data`` after fsync. Readers see the old or new file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    closed = False
+    try:
+        _write_all(fd, data)
+        os.fsync(fd)
+        os.close(fd)
+        closed = True
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    except Exception:
+        if not closed:
+            os.close(fd)
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+@contextmanager
+def exclusive_file_lock(lock_path: Path):
+    """Cross-process exclusive lock. One file description per acquisition."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _split_committed(raw: bytes) -> tuple[bytes, bytes]:
+    """Split a JSONL log into committed lines and an uncommitted tail.
+
+    A trailing record without a newline is committed only when it parses
+    as a full item. A partial write is the tail and is not trusted.
+    """
+    if not raw:
+        return b"", b""
+    if raw.endswith(b"\n"):
+        return raw, b""
+    cut = raw.rfind(b"\n")
+    head = raw[: cut + 1] if cut >= 0 else b""
+    tail = raw[len(head) :]
+    try:
+        parsed = json.loads(tail.decode("utf-8"))
+        Item.from_mapping(parsed)
+    except (UnicodeError, json.JSONDecodeError, ItemError, TypeError, ValueError):
+        return head, tail
+    if not tail.endswith(b"\n"):
+        tail += b"\n"
+    return head + tail, b""
+
+
+def _items_from_committed(raw: bytes) -> list[Item]:
+    items: list[Item] = []
+    if not raw:
+        return items
+    for line in raw.decode("utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        items.append(Item.from_mapping(json.loads(line)))
+    return items
 
 
 @dataclass(frozen=True)
@@ -154,18 +258,35 @@ class Chain:
 
         return _last_good([item.as_dict() for item in self._items])
 
+    def _lock_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".lock")
+
+    def _reload_from_disk(self) -> None:
+        raw = self.path.read_bytes() if self.path.is_file() else b""
+        committed, _tail = _split_committed(raw)
+        self._items = _items_from_committed(committed)
+
+    def _commit_new_items_unlocked(self, items: list[Item]) -> None:
+        """Commit new lines only after the caller has verified the candidate.
+
+        Committed lines are copied intact. A partial tail is not a record:
+        it is set aside and left out of the trusted log.
+        """
+        raw = self.path.read_bytes() if self.path.is_file() else b""
+        committed, tail = _split_committed(raw)
+        if tail:
+            atomic_write_bytes(self.path.with_name(self.path.name + ".tail-quarantine"), tail)
+        extra = b"".join((canonical_json(item.as_dict()) + "\n").encode("utf-8") for item in items)
+        atomic_write_bytes(self.path, committed + extra)
+        self._items = _items_from_committed(committed + extra)
+
     def append_item(self, item: Item) -> Item:
-        if item.hash in self.hashes():
+        with exclusive_file_lock(self._lock_path()):
+            self._reload_from_disk()
+            if item.hash in self.hashes():
+                return item
+            self._commit_new_items_unlocked([item])
             return item
-        if self.path.exists():
-            existing = self.path.read_text(encoding="utf-8")
-            if existing and not existing.endswith("\n"):
-                raise AppendOnlyError("refusing to rewrite a mid-file item")
-        self._items.append(item)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as handle:
-            handle.write(canonical_json(item.as_dict()) + "\n")
-        return item
 
     def append(
         self,
@@ -178,17 +299,22 @@ class Chain:
         created_at: str | None = None,
         extras: Mapping[str, Any] | None = None,
     ) -> Item:
-        prev = prev_hash if prev_hash is not None else self.last_hash()
-        item = Item.create(
-            payload=payload,
-            prev_hash=prev,
-            node_id=node_id,
-            kind=kind,
-            scope=scope,
-            created_at=created_at,
-            extras=extras,
-        )
-        return self.append_item(item)
+        with exclusive_file_lock(self._lock_path()):
+            self._reload_from_disk()
+            prev = prev_hash if prev_hash is not None else self.last_hash()
+            item = Item.create(
+                payload=payload,
+                prev_hash=prev,
+                node_id=node_id,
+                kind=kind,
+                scope=scope,
+                created_at=created_at,
+                extras=extras,
+            )
+            if item.hash in self.hashes():
+                return item
+            self._commit_new_items_unlocked([item])
+            return item
 
     def children_of(self, prev_hash: str) -> list[str]:
         return [item.hash for item in self._items if item.prev_hash == prev_hash]
@@ -203,46 +329,96 @@ class Chain:
     ) -> dict[str, Any]:
         """Union by hash. Dual-chain on same-prev conflict. Never rewrite.
 
-        Operator / reconcile may introduce a fork. A peer merge without
-        cite+lockset refuses auto-splice (SPLIT THE WIRES partition law).
+        The candidate graph is verified before any line is committed. An
+        invalid parent or a malformed batch is quarantined and leaves the
+        trusted chain unchanged. Operator / reconcile may introduce a fork.
+        A peer merge without cite+lockset refuses auto-splice.
         """
         from azieltether.wires import cite_ok, partition_rejoin
 
-        added = 0
-        skipped = 0
-        isolated = False
+        parsed: list[Item] = []
         for raw in incoming:
             try:
-                item = raw if isinstance(raw, Item) else Item.from_mapping(raw)
+                parsed.append(raw if isinstance(raw, Item) else Item.from_mapping(raw))
             except ItemError:
-                skipped += 1
-                continue
-            if item.hash in self.hashes():
-                skipped += 1
-                continue
-            would_fork = bool(self.children_of(item.prev_hash))
-            if would_fork and not operator:
-                splice = partition_rejoin(cite=cite, lockset=lockset, operator=False)
-                if not splice.get("ok") or not cite_ok(cite, lockset):
-                    isolated = True
+                return self._quarantine_report()
+
+        with exclusive_file_lock(self._lock_path()):
+            self._reload_from_disk()
+            added = 0
+            skipped = 0
+            isolated = False
+            staged: list[Item] = []
+            seen = set(self.hashes())
+            for item in parsed:
+                if item.hash in seen:
                     skipped += 1
                     continue
-            self.append_item(item)
-            added += 1
-        result = self.verify()
-        return {
+                would_fork = any(existing.prev_hash == item.prev_hash for existing in self._items) or any(
+                    staged_item.prev_hash == item.prev_hash for staged_item in staged
+                )
+                if would_fork and not operator:
+                    splice = partition_rejoin(cite=cite, lockset=lockset, operator=False)
+                    if not splice.get("ok") or not cite_ok(cite, lockset):
+                        isolated = True
+                        skipped += 1
+                        continue
+                staged.append(item)
+                seen.add(item.hash)
+            if staged:
+                candidate = verify_items(list(self._items) + staged)
+                if not candidate.ok:
+                    current = verify_items(self._items)
+                    return self._report(
+                        current,
+                        added=0,
+                        skipped=skipped + len(staged),
+                        isolated=isolated,
+                        code="CHAIN-QUARANTINE",
+                        quarantine=True,
+                    )
+                self._commit_new_items_unlocked(staged)
+                added = len(staged)
+            result = self.verify()
+            code = "WIRES-NO-AUTO-SPLICE" if isolated else "CHAIN-MERGE"
+            return self._report(result, added=added, skipped=skipped, isolated=isolated, code=code)
+
+    def _report(
+        self,
+        result: VerifyResult,
+        *,
+        added: int,
+        skipped: int,
+        isolated: bool,
+        code: str,
+        quarantine: bool = False,
+    ) -> dict[str, Any]:
+        body: dict[str, Any] = {
             "added": added,
             "skipped": skipped,
             "items": result.items,
-            "ok": result.ok and not isolated,
+            "ok": result.ok and not isolated and not quarantine,
             "isolate": isolated,
-            "code": "WIRES-NO-AUTO-SPLICE" if isolated else "CHAIN-MERGE",
+            "code": code,
             "dual_chain": [
-                {"prev_hash": f.prev_hash, "child_hashes": list(f.child_hashes)}
-                for f in result.dual_chain
+                {"prev_hash": fork.prev_hash, "child_hashes": list(fork.child_hashes)}
+                for fork in result.dual_chain
             ],
             "tip_hashes": list(result.tip_hashes),
         }
+        if quarantine:
+            body["quarantine"] = True
+        return body
+
+    def _quarantine_report(self) -> dict[str, Any]:
+        return self._report(
+            self.verify(),
+            added=0,
+            skipped=0,
+            isolated=False,
+            code="CHAIN-QUARANTINE",
+            quarantine=True,
+        )
 
     def refuse_erase(self) -> None:
         raise AppendOnlyError("tip expensive to erase; cold copies stay")
@@ -256,15 +432,9 @@ class Chain:
     @classmethod
     def load(cls, path: str | Path) -> Chain:
         pth = Path(path)
-        items: list[Item] = []
-        if pth.is_file():
-            for line in pth.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                raw = json.loads(line)
-                items.append(Item.from_mapping(raw))
-        return cls(pth, items)
+        raw = pth.read_bytes() if pth.is_file() else b""
+        committed, _tail = _split_committed(raw)
+        return cls(pth, _items_from_committed(committed))
 
     @classmethod
     def genesis(

@@ -19,7 +19,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from azieltether.canon import canonical_json, digest_mapping, require_hex64, sha256_hex
 from azieltether.errors import AppendOnlyError, SurvivalError
 from azieltether.item import Item
-from azieltether.wires import WIRES_SPEC, cite_ok, hash_holds
+from azieltether.wires import WIRES_SPEC, cite_shape_ok, hash_holds
 
 SURVIVAL_SPEC = "COLD-COPY-SURVIVAL-1.0"
 SURVIVAL_AUTHOR = "Aziel Eliab"
@@ -148,7 +148,7 @@ def erase_tip(
     """Tips are expensive to erase. Bytes stay; a tombstone is the only door."""
     if TIP_ERASE_FREE:
         return {"ok": True, "code": "SURVIVAL-TIP-ERASED", "author": SURVIVAL_AUTHOR}
-    if not (operator and cite_ok(cite, lockset) and dwell_ready):
+    if not (operator and cite_shape_ok(cite, lockset) and dwell_ready):
         raise AppendOnlyError(
             "tip expensive to erase: need operator + cite + lockset + 777s dwell"
         )

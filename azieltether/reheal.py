@@ -90,8 +90,20 @@ def trusted_pull_ok(
     lockset: str | None,
     digest_ok: bool,
     votes_for: int = 0,
+    authority: Mapping[str, Any] | None = None,
 ) -> bool:
-    if not own_tip or not cite_ok(cite, lockset):
+    auth = authority or {}
+    cites = auth.get("cites")
+    peers = auth.get("peers")
+    peer_id = auth.get("peer_id")
+    if not own_tip or not cite_ok(
+        cite,
+        lockset,
+        trusted_lockset=auth.get("lockset") if isinstance(auth.get("lockset"), str) else None,
+        known_cites=cites if isinstance(cites, (set, list, tuple)) else None,
+        peer_id=peer_id if isinstance(peer_id, str) else None,
+        authorized_peers=peers if isinstance(peers, (set, list, tuple)) else None,
+    ):
         return False
     try:
         if require_hex64("cite", cite) != require_hex64("own_tip", own_tip):
@@ -112,6 +124,7 @@ def decide(
     actor_node_id: str = "",
     failed_node_id: str = "",
     chatter: Mapping[str, Any] | None = None,
+    authority: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Own last good tip + trusted pull, else phoenix-WAIT."""
     if chatter is not None and not chatter_allowed(chatter):
@@ -125,6 +138,7 @@ def decide(
         lockset=lockset,
         digest_ok=digest_ok,
         votes_for=0,
+        authority=authority,
     ):
         return {
             "ok": True,
