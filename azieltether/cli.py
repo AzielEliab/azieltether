@@ -263,8 +263,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.cmd == "ui":
         from azieltether.ui import serve
 
+        from azieltether.ui import DEFAULT_PORT, cli_port_choice, port_in_use
+
+        port, fallback = cli_port_choice(args.port, DEFAULT_PORT, argv=raw)
         try:
-            serve(host=args.host, port=args.port, home=args.home)
+            serve(host=args.host, port=port, home=args.home, fallback=fallback)
+        except OSError as exc:
+            if not port_in_use(exc):
+                raise
+            return _fail(
+                f"Could not listen on {args.host}:{port}: address already in use "
+                "(by AzielTether or another local app). Try: azieltether ui --port <other port>",
+                as_json=as_json,
+            )
         except ValueError as exc:
             return _fail(exc, as_json=as_json)
         return 0
