@@ -38,6 +38,25 @@ from azieltether.queues import harvest
 from azieltether.store import Store
 
 
+def port_number(value: str) -> int:
+    """argparse type for --port: a whole number from 0 to 65535 (0 = OS-picked free port).
+
+    Rejects out-of-range values up front with a usage error (exit 2) instead of
+    letting the bind fail later with OverflowError.
+    """
+    try:
+        port = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"port must be a whole number from 0 to 65535 (got {value!r})"
+        ) from None
+    if not 0 <= port <= 65535:
+        raise argparse.ArgumentTypeError(
+            f"port must be a whole number from 0 to 65535 (got {port})"
+        )
+    return port
+
+
 class HumanParser(HumanParserMixin, argparse.ArgumentParser):
     """Subcommand parser: plain misuse errors, normal command help."""
 
@@ -98,7 +117,7 @@ def _build_parser() -> RootParser:
 
     p_ui = _cmd(sub, "ui", "Open the local app on 127.0.0.1:8874.")
     p_ui.add_argument("--host", default="127.0.0.1", help="Loopback host (default 127.0.0.1).")
-    p_ui.add_argument("--port", type=int, default=8874, help="Port (default 8874).")
+    p_ui.add_argument("--port", type=port_number, default=8874, help="Port (default 8874).")
 
     p_doc = _cmd(sub, "doctor", "Self-check. Pass/fail lines, or --json for the machine record.")
     p_doc.add_argument("--json", action="store_true", dest="as_json", help="Print doctor results as JSON.")
